@@ -1,240 +1,376 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-printer-queue-management: printer queue management component model.
+//! SigmaOS-printer-queue-management: CUPS print-queue administration.
 //!
-//! Real implementation: queues, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Real implementation over the CUPS command line: `lpstat` queue/state
+//! enumeration, `lpadmin` queue create/remove/default, `cupsenable`/
+//! `cupsdisable`/`cupsaccept`/`cupsreject` state control, `lpinfo`
+//! device/driver discovery, and `cancel` job control.
+//!
+//! Backend binaries are env-overridable: `SIGMAOS_LPSTAT`,
+//! `SIGMAOS_LPADMIN`, `SIGMAOS_LPINFO`, `SIGMAOS_CANCEL`,
+//! `SIGMAOS_CUPSENABLE`, `SIGMAOS_CUPSDISABLE`, `SIGMAOS_CUPSACCEPT`,
+//! `SIGMAOS_CUPSREJECT`.
 
-use std::collections::BTreeMap;
-use std::fmt;
+use std::io;
+use std::process::{Command, Stdio};
 
+/// Administrative state of a queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminState {
+    /// `lpadmin -E` / enabled.
+    Enabled,
+    /// `lpadmin -D` / disabled.
+    Disabled,
+}
+
+/// Job-processing state from `lpstat -p`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobState {
+    /// `is idle`
+    Idle,
+    /// `is printing job N`
+    Printing(u32),
+    /// `is processing job N`
+    Processing(u32),
+    /// Any other reported state text.
+    Other(String),
+}
+
+/// A CUPS queue.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Queue {
-    pub id: String,
+    /// Queue name.
     pub name: String,
-    pub kind: String,
-    pub detail: String,
+    /// Processing state.
+    pub state: JobState,
+    /// Enabled/disabled (lpadmin -E/-D).
+    pub admin: AdminState,
+    /// Accepting jobs (cupsaccept/cupsreject).
+    pub accepting: bool,
+    /// Device URI from `lpstat -v` when known.
+    pub uri: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
+fn tool(env: &str, default: &str) -> String {
+    std::env::var(env)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default.to_string())
 }
 
-#[derive(Debug)]
-pub enum PrinterQueueManagementError {
-    EmptyQueueName,
-    DuplicateQueue(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
+fn run(prog: &str, args: &[&str]) -> io::Result<std::process::Output> {
+    Command::new(prog).args(args).stdin(Stdio::null()).output()
 }
 
-impl fmt::Display for PrinterQueueManagementError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyQueueName => write!(f, "queue name must not be empty"),
-            Self::DuplicateQueue(id) => write!(f, "duplicate queue {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
-        }
-    }
+fn run_str(prog: &str, args: &[&str]) -> io::Result<String> {
+    let out = run(prog, args)?;
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-impl std::error::Error for PrinterQueueManagementError {}
-
-pub struct PrinterQueueManagement {
-    pub name: String,
-    queues: BTreeMap<String, Queue>,
-    events: BTreeMap<String, Event>,
+/// Parse one `lpstat -p` line:
+/// `printer NAME is STATE[.][ enabled|disabled since|until ...]`
+pub fn parse_lpstat_p(line: &str) -> Option<(String, JobState, AdminState)> {
+    let line = line.trim();
+    let rest = line.strip_prefix("printer ")?;
+    let (name, rest) = rest.split_once(" is ")?;
+    let name = name.trim().to_string();
+    // State text ends at the first '.'; the admin clause follows.
+    let (state_txt, admin_txt) = match rest.split_once('.') {
+        Some((s, a)) => (s.trim(), a),
+        None => (rest.trim(), ""),
+    };
+    let state = if state_txt == "idle" {
+        JobState::Idle
+    } else if let Some(job) = state_txt
+        .strip_prefix("printing job ")
+        .and_then(|n| n.trim().parse::<u32>().ok())
+    {
+        JobState::Printing(job)
+    } else if let Some(job) = state_txt
+        .strip_prefix("processing job ")
+        .and_then(|n| n.trim().parse::<u32>().ok())
+    {
+        JobState::Processing(job)
+    } else {
+        JobState::Other(state_txt.to_string())
+    };
+    let admin = if admin_txt.trim_start().starts_with("disabled") {
+        AdminState::Disabled
+    } else {
+        AdminState::Enabled
+    };
+    Some((name, state, admin))
 }
 
-impl PrinterQueueManagement {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            queues: BTreeMap::new(),
-            events: BTreeMap::new(),
+/// Parse `lpstat -a` lines:
+/// `NAME accepting requests since ...` / `NAME not accepting requests ...`
+pub fn parse_lpstat_a(out: &str) -> Vec<(String, bool)> {
+    let mut v = Vec::new();
+    for line in out.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
         }
-    }
-
-    pub fn add_queue(&mut self, item: Queue) -> Result<(), PrinterQueueManagementError> {
-        if item.name.trim().is_empty() {
-            return Err(PrinterQueueManagementError::EmptyQueueName);
-        }
-        let id = item.id.clone();
-        if self.queues.contains_key(&id) {
-            return Err(PrinterQueueManagementError::DuplicateQueue(id.clone()));
-        }
-        self.queues.insert(id, item);
-        Ok(())
-    }
-
-    pub fn queue_count(&self) -> usize {
-        self.queues.len()
-    }
-
-    pub fn get_queue(&self, id: &str) -> Option<&Queue> {
-        self.queues.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), PrinterQueueManagementError> {
-        if event.subject.trim().is_empty() {
-            return Err(PrinterQueueManagementError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn queues(&self) -> impl Iterator<Item = &Queue> {
-        self.queues.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.queues.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, PrinterQueueManagementError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(PrinterQueueManagementError::Io(e)),
+        // Name ends at first whitespace; rest tells accepting state.
+        let Some((name, rest)) = line.split_once(char::is_whitespace) else {
+            continue;
         };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || PrinterQueueManagementError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_queue(Queue {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
-                }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
+        let accepting = rest.trim_start().starts_with("accepting");
+        v.push((name.to_string(), accepting));
+    }
+    v
+}
+
+/// Parse `lpstat -v` lines: `device for NAME: URI`
+pub fn parse_lpstat_v(out: &str) -> Vec<(String, String)> {
+    let mut v = Vec::new();
+    for line in out.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("device for ") {
+            if let Some((name, uri)) = rest.split_once(": ") {
+                v.push((name.trim().to_string(), uri.trim().to_string()));
             }
         }
-        Ok(store)
     }
+    v
+}
+
+/// Enumerate all queues with merged state from `lpstat -p -a -v`.
+pub fn list_queues() -> io::Result<Vec<Queue>> {
+    let lpstat = tool("SIGMAOS_LPSTAT", "lpstat");
+    let p = run_str(&lpstat, &["-p"])?;
+    let a = run_str(&lpstat, &["-a"]).unwrap_or_default();
+    let v = run_str(&lpstat, &["-v"]).unwrap_or_default();
+
+    let accepting: std::collections::HashMap<String, bool> =
+        parse_lpstat_a(&a).into_iter().collect();
+    let uris: std::collections::HashMap<String, String> = parse_lpstat_v(&v).into_iter().collect();
+
+    let mut queues = Vec::new();
+    for line in p.lines() {
+        let Some((name, state, admin)) = parse_lpstat_p(line) else {
+            continue;
+        };
+        queues.push(Queue {
+            accepting: accepting.get(&name).copied().unwrap_or(true),
+            uri: uris.get(&name).cloned(),
+            name,
+            state,
+            admin,
+        });
+    }
+    Ok(queues)
+}
+
+/// Find a queue by name.
+pub fn find_queue<'a>(queues: &'a [Queue], name: &str) -> Option<&'a Queue> {
+    queues.iter().find(|q| q.name == name)
+}
+
+fn cups_ctl(tool_env: &str, default: &str, name: &str) -> io::Result<()> {
+    let prog = tool(tool_env, default);
+    let out = run(&prog, &[name])?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "{prog} {name} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )))
+    }
+}
+
+/// Create a queue: `lpadmin -p NAME -E -v URI -m PPD` (or `-P ppd-file`).
+pub fn add_queue(name: &str, uri: &str, ppd: &str) -> io::Result<()> {
+    if name.is_empty() || uri.is_empty() || ppd.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "add: name, uri and ppd are required",
+        ));
+    }
+    let lpadmin = tool("SIGMAOS_LPADMIN", "lpadmin");
+    // `-m` takes a PPD model name; `-P` a file path. Use -P when the arg
+    // looks like a path, else -m.
+    let ppd_flag = if ppd.contains('/') { "-P" } else { "-m" };
+    let out = run(&lpadmin, &["-p", name, "-E", "-v", uri, ppd_flag, ppd])?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "lpadmin failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )))
+    }
+}
+
+/// Remove a queue: `lpadmin -x NAME`.
+pub fn remove_queue(name: &str) -> io::Result<()> {
+    let lpadmin = tool("SIGMAOS_LPADMIN", "lpadmin");
+    let out = run(&lpadmin, &["-x", name])?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "lpadmin -x failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )))
+    }
+}
+
+/// Set the system default queue: `lpadmin -d NAME`.
+pub fn set_default(name: &str) -> io::Result<()> {
+    let lpadmin = tool("SIGMAOS_LPADMIN", "lpadmin");
+    let out = run(&lpadmin, &["-d", name])?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "lpadmin -d failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )))
+    }
+}
+
+/// Enable/disable job processing.
+pub fn set_enabled(name: &str, enabled: bool) -> io::Result<()> {
+    cups_ctl(
+        if enabled {
+            "SIGMAOS_CUPSENABLE"
+        } else {
+            "SIGMAOS_CUPSDISABLE"
+        },
+        if enabled { "cupsenable" } else { "cupsdisable" },
+        name,
+    )
+}
+
+/// Accept/reject new jobs.
+pub fn set_accepting(name: &str, accepting: bool) -> io::Result<()> {
+    cups_ctl(
+        if accepting {
+            "SIGMAOS_CUPSACCEPT"
+        } else {
+            "SIGMAOS_CUPSREJECT"
+        },
+        if accepting {
+            "cupsaccept"
+        } else {
+            "cupsreject"
+        },
+        name,
+    )
+}
+
+/// Cancel jobs: `cancel -a NAME` (all on queue) or a specific job id.
+pub fn cancel(jobspec: &str) -> io::Result<()> {
+    let cancel = tool("SIGMAOS_CANCEL", "cancel");
+    let out = run(&cancel, &[jobspec])?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "cancel failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )))
+    }
+}
+
+/// `lpinfo -v` device URIs.
+pub fn list_device_uris() -> io::Result<Vec<String>> {
+    let lpinfo = tool("SIGMAOS_LPINFO", "lpinfo");
+    let out = run_str(&lpinfo, &["-v"])?;
+    Ok(out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+/// `lpinfo -m` driver/PPD list, optionally filtered by substring.
+pub fn list_drivers(filter: Option<&str>) -> io::Result<Vec<String>> {
+    let lpinfo = tool("SIGMAOS_LPINFO", "lpinfo");
+    let out = run_str(&lpinfo, &["-m"])?;
+    Ok(out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .filter(|l| filter.is_none_or(|f| l.to_ascii_lowercase().contains(&f.to_ascii_lowercase())))
+        .map(str::to_string)
+        .collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_queue(id: &str, name: &str) -> Queue {
-        Queue {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
+    #[test]
+    fn parse_lpstat_p_real() {
+        let (n, s, a) = parse_lpstat_p(
+            "printer Canon_MF240 is idle.  enabled since Monday 07 December 2026 02:05:45 PM",
+        )
+        .unwrap();
+        assert_eq!(n, "Canon_MF240");
+        assert_eq!(s, JobState::Idle);
+        assert_eq!(a, AdminState::Enabled);
+
+        let (_, s2, a2) =
+            parse_lpstat_p("printer HP_Laser is printing job 42. disabled since Tue 01 Jan 2020")
+                .unwrap();
+        assert_eq!(s2, JobState::Printing(42));
+        assert_eq!(a2, AdminState::Disabled);
+        assert!(parse_lpstat_p("no system default destination").is_none());
+    }
+
+    #[test]
+    fn parse_lpstat_a_v() {
+        let a = parse_lpstat_a(
+            "Canon_MF240 accepting requests since Monday\n\
+             Old_Printer not accepting requests since Tuesday\n",
+        );
+        assert_eq!(
+            a,
+            vec![
+                ("Canon_MF240".to_string(), true),
+                ("Old_Printer".to_string(), false),
+            ]
+        );
+        let v = parse_lpstat_v("device for Canon_MF240: socket://192.168.1.91:9100\n");
+        assert_eq!(v[0].1, "socket://192.168.1.91:9100");
+    }
+
+    #[test]
+    fn list_queues_stubbed() {
+        let dir = std::env::temp_dir().join(format!("sigcups-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stub = dir.join("lpstat");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\ncase \"$1\" in\n\
+             -p) echo \"printer TestPrinter is idle.  enabled since Mon 01 Jan 2024\";;\n\
+             -a) echo \"TestPrinter accepting requests since Mon 01 Jan 2024\";;\n\
+             -v) echo \"device for TestPrinter: ipp://printer.local/ipp\";;\n\
+esac\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        std::env::set_var("SIGMAOS_LPSTAT", &stub);
+        let qs = list_queues().unwrap();
+        std::env::remove_var("SIGMAOS_LPSTAT");
+        assert_eq!(qs.len(), 1);
+        assert_eq!(qs[0].name, "TestPrinter");
+        assert!(qs[0].accepting);
+        assert_eq!(qs[0].uri.as_deref(), Some("ipp://printer.local/ipp"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn test_create() {
-        let m = PrinterQueueManagement::new("PrinterQueueManagement");
-        assert_eq!(m.name, "PrinterQueueManagement");
-        assert_eq!(m.queue_count(), 0);
-        assert_eq!(m.event_count(), 0);
-    }
-
-    #[test]
-    fn test_add_queue() {
-        let mut m = PrinterQueueManagement::new("PrinterQueueManagement");
-        m.add_queue(sample_queue("a1", "Alpha")).unwrap();
-        assert_eq!(m.queue_count(), 1);
-        assert!(m.get_queue("a1").is_some());
-    }
-
-    #[test]
-    fn test_empty_name_rejected() {
-        let mut m = PrinterQueueManagement::new("PrinterQueueManagement");
-        assert!(m.add_queue(sample_queue("x", "   ")).is_err());
-    }
-
-    #[test]
-    fn test_duplicate_rejected() {
-        let mut m = PrinterQueueManagement::new("PrinterQueueManagement");
-        m.add_queue(sample_queue("x", "One")).unwrap();
-        assert!(m.add_queue(sample_queue("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = PrinterQueueManagement::new("PrinterQueueManagement");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+    fn add_queue_rejects_empty() {
+        assert!(add_queue("", "ipp://x", "drv").is_err());
+        assert!(add_queue("q", "", "drv").is_err());
     }
 }

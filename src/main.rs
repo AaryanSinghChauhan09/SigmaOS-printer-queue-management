@@ -1,75 +1,63 @@
-//! SigmaOS-printer-queue-management — CLI over the persistent queue store.
+//! SigmaOS-printer-queue-management — CUPS queue administration CLI.
 //!
 //! Commands:
-//!   queue add <id> <name> [kind] [detail]
-//!   queue list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
-//!
-//! Store location: `--store PATH`, `$SIGMAOS_PRINTER_QUEUE_MANAGEMENT_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/printer-queue-management.db`.
+//!   list                    — queues with state/admin/accepting/uri
+//!   add <name> <uri> <ppd>  — create queue (lpadmin -p -E -v -m/-P)
+//!   remove <name>           — lpadmin -x
+//!   enable|disable <name>   — cupsenable/cupsdisable
+//!   accept|reject <name>    — cupsaccept/cupsreject
+//!   default <name>          — lpadmin -d
+//!   cancel <job|printer>    — cancel
+//!   devices                 — lpinfo -v
+//!   drivers [substr]        — lpinfo -m [filtered]
 
-use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use printer_queue_management::{Event, PrinterQueueManagement, Queue};
+use printer_queue_management::{
+    add_queue, find_queue, list_device_uris, list_drivers, list_queues, remove_queue,
+    set_accepting, set_default, set_enabled, AdminState, JobState,
+};
 
 fn fail(msg: impl std::fmt::Display) -> ExitCode {
-    eprintln!("sigmaos-printer-queue-management: {msg}");
+    eprintln!("sigmaos-printers: {msg}");
     ExitCode::FAILURE
 }
 
 fn usage() -> ! {
     eprintln!(
-        "usage: sigmaos-printer-queue-management [--store PATH] <command>\n\
+        "usage: sigmaos-printers <command>\n\
          \n\
          commands:\n\
-         \x20 queue add <id> <name> [kind] [detail]\n\
-         \x20 queue list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
+         \x20 list\n\
+         \x20 add <name> <device-uri> <ppd-or-model>\n\
+         \x20 remove <name>\n\
+         \x20 enable <name> | disable <name>\n\
+         \x20 accept <name> | reject <name>\n\
+         \x20 default <name>\n\
+         \x20 cancel <job-id-or--a printer>\n\
+         \x20 devices\n\
+         \x20 drivers [filter]"
     );
     std::process::exit(2);
 }
 
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_PRINTER_QUEUE_MANAGEMENT_STORE")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/printer-queue-management.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".local/state/sigmaos/printer-queue-management.db"))
-        })
-        .unwrap_or_else(|| PathBuf::from("printer-queue-management.db"));
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
-            }
-        } else {
-            rest.push(a.clone());
-        }
-    }
-    Ok((path, rest))
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+fn state_str(q: &printer_queue_management::Queue) -> String {
+    let job = match &q.state {
+        JobState::Idle => "idle".to_string(),
+        JobState::Printing(n) => format!("printing job {n}"),
+        JobState::Processing(n) => format!("processing job {n}"),
+        JobState::Other(s) => s.clone(),
+    };
+    let admin = match q.admin {
+        AdminState::Enabled => "enabled",
+        AdminState::Disabled => "disabled",
+    };
+    let acc = if q.accepting {
+        "accepting"
+    } else {
+        "rejecting"
+    };
+    format!("{job}, {admin}, {acc}")
 }
 
 fn main() -> ExitCode {
@@ -77,88 +65,130 @@ fn main() -> ExitCode {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         usage();
     }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
+    let Some((cmd, rest)) = args.split_first() else {
+        usage();
     };
-    let mut store = match PrinterQueueManagement::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
-
-    let mut dirty = false;
-    match cmd {
-        "queue" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_queue(Queue {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+    match cmd.as_str() {
+        "list" => match list_queues() {
+            Ok(qs) => {
+                if qs.is_empty() {
+                    println!("no queues configured");
                 }
-            }
-            Some("list") => {
-                for it in store.queues() {
-                    println!("{}\t{}\t{}\t{}", it.id, it.name, it.kind, it.detail);
+                for q in &qs {
+                    let uri = q.uri.as_deref().unwrap_or("-");
+                    println!("{:<24} {:<38} {}", q.name, uri, state_str(q));
                 }
+                ExitCode::SUCCESS
             }
-            _ => usage(),
+            Err(e) => fail(format!("lpstat failed: {e}")),
         },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+        "add" => {
+            let (Some(name), Some(uri), Some(ppd)) = (rest.first(), rest.get(1), rest.get(2))
+            else {
+                return fail("usage: add <name> <device-uri> <ppd-or-model>");
+            };
+            match add_queue(name, uri, ppd) {
+                Ok(()) => {
+                    println!("added queue {name}");
+                    ExitCode::SUCCESS
                 }
+                Err(e) => fail(e),
             }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
-                }
-            }
-            _ => usage(),
-        },
-        "stats" => {
-            println!("queues: {}", store.queue_count());
-            println!("events: {}", store.event_count());
         }
+        "remove" => {
+            let Some(name) = rest.first() else {
+                return fail("usage: remove <name>");
+            };
+            match remove_queue(name) {
+                Ok(()) => {
+                    println!("removed queue {name}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "enable" | "disable" | "accept" | "reject" => {
+            let Some(name) = rest.first() else {
+                return fail(format!("usage: {cmd} <name>"));
+            };
+            let queues = match list_queues() {
+                Ok(q) => q,
+                Err(e) => return fail(format!("lpstat failed: {e}")),
+            };
+            if find_queue(&queues, name).is_none() {
+                return fail(format!("no such queue: {name}"));
+            }
+            let res = match cmd.as_str() {
+                "enable" => set_enabled(name, true),
+                "disable" => set_enabled(name, false),
+                "accept" => set_accepting(name, true),
+                _ => set_accepting(name, false),
+            };
+            match res {
+                Ok(()) => {
+                    println!("{cmd} {name}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "default" => {
+            let Some(name) = rest.first() else {
+                return fail("usage: default <name>");
+            };
+            match set_default(name) {
+                Ok(()) => {
+                    println!("default queue: {name}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "cancel" => {
+            // Supports `cancel <job>` and `cancel -a <printer>`.
+            if rest.is_empty() {
+                return fail("usage: cancel <job-id> | cancel -a <printer>");
+            }
+            let prog = std::env::var("SIGMAOS_CANCEL").unwrap_or_else(|_| "cancel".into());
+            let spec = if rest[0] == "-a" {
+                let Some(p) = rest.get(1) else {
+                    return fail("usage: cancel -a <printer>");
+                };
+                format!("-a {p}")
+            } else {
+                rest[0].clone()
+            };
+            let argv: Vec<&str> = spec
+                .split_once(' ')
+                .map(|(f, s)| vec![f, s])
+                .unwrap_or_else(|| vec![spec.as_str()]);
+            match std::process::Command::new(prog).args(&argv).status() {
+                Ok(s) if s.success() => {
+                    println!("cancelled {spec}");
+                    ExitCode::SUCCESS
+                }
+                Ok(s) => fail(format!("cancel exited {s}")),
+                Err(e) => fail(format!("cancel failed: {e}")),
+            }
+        }
+        "devices" => match list_device_uris() {
+            Ok(uris) => {
+                for u in &uris {
+                    println!("{u}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(format!("lpinfo -v failed: {e}")),
+        },
+        "drivers" => match list_drivers(rest.first().map(String::as_str)) {
+            Ok(d) => {
+                for x in d.iter().take(50) {
+                    println!("{x}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(format!("lpinfo -m failed: {e}")),
+        },
         _ => usage(),
     }
-
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
-        }
-    }
-    ExitCode::SUCCESS
 }
