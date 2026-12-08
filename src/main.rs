@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-printer-queue-management — CUPS queue administration CLI.
 //!
 //! Commands:
