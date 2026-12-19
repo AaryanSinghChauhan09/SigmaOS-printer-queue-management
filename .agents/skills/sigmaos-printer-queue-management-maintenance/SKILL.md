@@ -1,6 +1,6 @@
 ---
 name: sigmaos-printer-queue-management-maintenance
-description: Maintain SigmaOS-printer-queue-management (system): Printer Queue Management
+description: "Maintain SigmaOS-printer-queue-management (system): Printer Queue Management"
 ---
 
 # SigmaOS-printer-queue-management Maintenance & Parity Skill
