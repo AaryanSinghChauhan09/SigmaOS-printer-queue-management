@@ -7,7 +7,7 @@ description = "Printer Queue Management"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-printer-queue-management"]
 depends_on = []
 
 [maturity]
