@@ -3,7 +3,7 @@ name = "SigmaOS-printer-queue-management"
 tier = 2
 stability = "beta"
 language = "rust"
-description = "Printer Queue Management"
+description = "CUPS print-queue administration."
 upstream = []
 
 [contract]

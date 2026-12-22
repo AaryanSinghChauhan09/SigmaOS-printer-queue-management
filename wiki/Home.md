@@ -1,10 +1,10 @@
 # SigmaOS-printer-queue-management
 
-Printer Queue Management
+CUPS print-queue administration.
 
 ## Overview
 
-`SigmaOS-printer-queue-management` — Printer Queue Management. It follows the fleet-wide
+`SigmaOS-printer-queue-management` — CUPS print-queue administration.. It follows the fleet-wide
 engineering principles: single responsibility, fail-fast errors, secure
 defaults, AAA-tested code, and SigmaOS identity only.
 

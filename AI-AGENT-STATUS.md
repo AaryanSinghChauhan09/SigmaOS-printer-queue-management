@@ -7,7 +7,7 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 ## Current working status
 
 - **Component:** SigmaOS-printer-queue-management
-- **Description:** Printer Queue Management
+- **Description:** CUPS print-queue administration.
 - **Implementation:** Rust — 3 source file(s), ~587 LOC + 1 shell script(s), ~77 LOC
 - **Language:** rust · **Maturity:** Implemented
 - **Tests:** `tests/` present · **CI workflows:** 3

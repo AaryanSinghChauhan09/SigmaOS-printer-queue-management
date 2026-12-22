@@ -4,7 +4,7 @@
 
 ## 1. Current Working Status
 
-- **Description:** Printer Queue Management
+- **Description:** CUPS print-queue administration.
 - **Working State:** **Implemented & Tested**
 - **Component Metadata:** Name `SigmaOS-printer-queue-management` · Version `0.1.0` · Kind `printing` · Category `Printing`
 - **Declared Maturity:** `Implemented` | **Active Registry (`COMPONENTS-ACTIVE.toml`):** No

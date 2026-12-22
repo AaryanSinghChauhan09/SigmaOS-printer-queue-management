@@ -1,6 +1,6 @@
 # SigmaOS-printer-queue-management
 
-- **Description:** Printer Queue Management
+- **Description:** CUPS print-queue administration.
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 2 source file(s), ~577 non-empty LOC
 - **Tests:** `tests/` present

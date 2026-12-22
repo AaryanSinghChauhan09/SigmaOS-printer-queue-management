@@ -1,6 +1,6 @@
 # SigmaOS-printer-queue-management Component Wiki
 
-Printer Queue Management
+CUPS print-queue administration.
 
 ## Component contract
 
