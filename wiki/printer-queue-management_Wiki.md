@@ -4,7 +4,7 @@ Printer Queue Management
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-printer-queue-management`
 - **Maturity:** Implemented
 - **Language:** rust
 
